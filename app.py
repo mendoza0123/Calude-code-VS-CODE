@@ -78,6 +78,126 @@ def _build_excel_report(tables: dict[str, pd.DataFrame]) -> bytes:
 
 
 # --------------------------------------------------------------------------- #
+# Drill-down modals
+# --------------------------------------------------------------------------- #
+
+@st.dialog("Party Detail", width="large")
+def show_party_dialog(df: pd.DataFrame, party: str) -> None:
+    """Modal: full transaction history for one supplier."""
+    ledger = analysis.party_ledger(df, party)
+    st.markdown(f"### \U0001f4cb {party} — Full History")
+    if ledger.empty:
+        st.warning(f"No data for **{party}** under the current filters.")
+        return
+    total_qty = ledger["qty"].sum()
+    total_amount = ledger["amount"].sum()
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Total Bills",       f"{len(ledger):,}")
+    k2.metric("Total Qty (mtrs)",  f"{total_qty:,.0f}")
+    k3.metric("Total Amount",      analysis.format_inr(total_amount))
+    k4.metric("Weighted Avg Rate", f"\u20b9{(total_amount / total_qty if total_qty else 0):,.2f}")
+    # Annual spend bar
+    yearly = (
+        ledger.groupby("fiscal_year", dropna=True)
+        .agg(total_amount=("amount", "sum"))
+        .reset_index()
+        .sort_values("fiscal_year")
+    )
+    st.plotly_chart(
+        px.bar(yearly, x="fiscal_year", y="total_amount", text_auto=".3s",
+               title=f"Annual spend — {party}",
+               labels={"fiscal_year": "FY", "total_amount": "Amount (\u20b9)"}),
+        use_container_width=True, key=f"dlg_pa_{party}",
+    )
+    # Quality breakdown bar
+    qb = (
+        ledger.groupby("quality", dropna=True)["amount"]
+        .sum().sort_values(ascending=False).reset_index()
+    )
+    st.plotly_chart(
+        px.bar(qb, x="quality", y="amount",
+               title=f"Quality breakdown — {party}",
+               labels={"quality": "Quality", "amount": "Amount (\u20b9)"}),
+        use_container_width=True, key=f"dlg_pq_{party}",
+    )
+    # Transaction table
+    st.markdown("**All transactions**")
+    disp = ledger.copy()
+    disp["bill_date"] = disp["bill_date"].dt.strftime("%d-%b-%Y")
+    disp["amount"] = disp["amount"].map(analysis.format_inr)
+    disp["rate"]   = disp["rate"].map(lambda v: f"{v:,.2f}" if pd.notna(v) else "")
+    disp["qty"]    = disp["qty"].map(lambda v: f"{v:,.2f}" if pd.notna(v) else "")
+    st.dataframe(disp, use_container_width=True, hide_index=True, height=300)
+    safe = party.replace(" ", "_").replace("/", "-")
+    st.download_button(
+        "\u2b07 Download CSV",
+        data=ledger.to_csv(index=False).encode("utf-8"),
+        file_name=f"ledger_{safe}.csv",
+        mime="text/csv",
+        key=f"dlg_pdl_{party}",
+    )
+
+
+@st.dialog("Quality Profile", width="large")
+def show_quality_dialog(df: pd.DataFrame, quality: str) -> None:
+    """Modal: rate profile and transaction history for one fabric quality."""
+    st.markdown(f"### \U0001f9f5 {quality} — Quality Profile")
+    q_df = df.loc[df["quality"] == quality]
+    if q_df.empty:
+        st.warning(f"No data for **{quality}** under the current filters.")
+        return
+    total_qty = q_df["qty"].sum(skipna=True)
+    total_amount = q_df["amount"].sum(skipna=True)
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Total Bills",      f"{len(q_df):,}")
+    k2.metric("Total Qty (mtrs)", f"{total_qty:,.0f}")
+    k3.metric("Total Amount",     analysis.format_inr(total_amount))
+    k4.metric("Avg Rate",         f"\u20b9{(total_amount / total_qty if total_qty else 0):,.2f}")
+    # Supplier comparison bar (cheapest to costliest)
+    pr = analysis.party_rates_for_quality(df, quality)
+    if not pr.empty:
+        st.plotly_chart(
+            px.bar(pr, x="party", y="avg_rate",
+                   hover_data={"min_rate": ":.2f", "max_rate": ":.2f",
+                               "total_qty": ":,.0f", "bill_count": True},
+                   title=f"Rate by supplier — {quality}",
+                   labels={"avg_rate": "Avg Rate (\u20b9/mtr)", "party": "Party"}),
+            use_container_width=True, key=f"dlg_qp_{quality}",
+        )
+    # Rate trend line
+    rt = analysis.quality_rate_trend(df)
+    qt = rt.loc[rt["quality"] == quality]
+    if not qt.empty:
+        st.plotly_chart(
+            px.line(qt, x="month_start", y="avg_rate", markers=True,
+                    hover_data={"total_qty": ":,.0f", "bill_count": True, "fiscal_year": True},
+                    title=f"Rate trend — {quality}",
+                    labels={"month_start": "Month", "avg_rate": "Avg Rate (\u20b9/mtr)"}),
+            use_container_width=True, key=f"dlg_qt_{quality}",
+        )
+    # Transaction table
+    st.markdown("**All transactions**")
+    disp = q_df.sort_values(["bill_date", "bill_no"], ascending=[False, False]).copy()
+    disp["bill_date"] = disp["bill_date"].dt.strftime("%d-%b-%Y")
+    disp["amount"] = disp["amount"].map(analysis.format_inr)
+    disp["rate"]   = disp["rate"].map(lambda v: f"{v:,.2f}" if pd.notna(v) else "")
+    disp["qty"]    = disp["qty"].map(lambda v: f"{v:,.2f}" if pd.notna(v) else "")
+    display_cols = [c for c in
+                    ["fiscal_year", "bill_date", "bill_no", "party", "quality", "qty", "rate", "amount"]
+                    if c in disp.columns]
+    st.dataframe(disp[display_cols], use_container_width=True, hide_index=True, height=300)
+    safe = quality.replace(" ", "_").replace("/", "-")
+    dl_df = q_df.sort_values(["bill_date", "bill_no"], ascending=[False, False])
+    st.download_button(
+        "\u2b07 Download CSV",
+        data=dl_df.to_csv(index=False).encode("utf-8"),
+        file_name=f"quality_{safe}.csv",
+        mime="text/csv",
+        key=f"dlg_qdl_{quality}",
+    )
+
+
+# --------------------------------------------------------------------------- #
 # Sidebar — data source, uploads, column mapping, filters
 # --------------------------------------------------------------------------- #
 
@@ -258,7 +378,13 @@ with tab_party:
             title=f"Top {top_n} parties by total amount",
         )
         fig.update_layout(height=max(400, 22 * top_n), margin=dict(l=0, r=0, t=50, b=0))
-        st.plotly_chart(fig, use_container_width=True)
+        ev_pt = st.plotly_chart(fig, use_container_width=True,
+                                on_select="rerun", key="party_totals_bar")
+        _pts = ev_pt.selection.points if ev_pt and ev_pt.selection else []
+        if _pts:
+            _clicked = _pts[0].get("y")  # horizontal bar → y = party name
+            if _clicked:
+                show_party_dialog(df, _clicked)
  
         display = party_df.copy()
         display["total_amount"] = display["total_amount"].map(analysis.format_inr)
@@ -282,7 +408,13 @@ with tab_quality:
             labels={"total_amount": "Total Amount (\u20b9)", "quality": "Quality"},
             title="Total purchase amount by quality",
         )
-        st.plotly_chart(fig, use_container_width=True)
+        ev_qa = st.plotly_chart(fig, use_container_width=True,
+                                on_select="rerun", key="quality_analysis_bar")
+        _pts = ev_qa.selection.points if ev_qa and ev_qa.selection else []
+        if _pts:
+            _clicked = _pts[0].get("x")  # vertical bar → x = quality name
+            if _clicked:
+                show_quality_dialog(df, _clicked)
  
         display = q_df.copy()
         display["total_amount"] = display["total_amount"].map(analysis.format_inr)
@@ -391,7 +523,13 @@ with tab_pricegap:
                     labels={"avg_rate": "Avg Rate (\u20b9/mtr)", "party": "Party"},
                     title=f"Avg rate per party for {picked}",
                 )
-                st.plotly_chart(fig, use_container_width=True)
+                ev_pg = st.plotly_chart(fig, use_container_width=True,
+                                        on_select="rerun", key="pricegap_party_bar")
+                _pts = ev_pg.selection.points if ev_pg and ev_pg.selection else []
+                if _pts:
+                    _clicked = _pts[0].get("x")  # vertical bar → x = party name
+                    if _clicked:
+                        show_party_dialog(df, _clicked)
  
                 disp = detail.copy()
                 for col in ("min_rate", "avg_rate", "max_rate"):
@@ -438,7 +576,19 @@ with tab_rate_trend:
                 hover_data={"total_qty": ":,.0f", "bill_count": True, "fiscal_year": True},
             )
             fig.update_layout(hovermode="x unified")
-            st.plotly_chart(fig, use_container_width=True)
+            ev_rt = st.plotly_chart(fig, use_container_width=True,
+                                    on_select="rerun", key="rate_trend_line")
+            _pts = ev_rt.selection.points if ev_rt and ev_rt.selection else []
+            if _pts:
+                pt = _pts[0]
+                # px.line(color="quality") sets legendgroup to the quality name
+                _clicked = pt.get("legendgroup")
+                if not _clicked:
+                    cn = pt.get("curveNumber")
+                    if cn is not None and cn < len(selected_q):
+                        _clicked = selected_q[cn]
+                if _clicked:
+                    show_quality_dialog(df, _clicked)
 
             disp = plot_df[["quality", "year_month", "fiscal_year", "avg_rate", "total_qty", "bill_count"]].copy()
             disp["year_month"] = disp["year_month"].astype(str)
@@ -582,7 +732,14 @@ with tab_concentration:
                 hole=0.35,
             )
             fig_pie.update_traces(textposition="inside", textinfo="percent+label")
-            st.plotly_chart(fig_pie, use_container_width=True)
+            ev_pie = st.plotly_chart(fig_pie, use_container_width=True,
+                                     on_select="rerun", key="supplier_risk_pie")
+            _pts = ev_pie.selection.points if ev_pie and ev_pie.selection else []
+            if _pts:
+                _label = _pts[0].get("label", "")
+                # Skip the aggregated "Others (N)" bucket
+                if _label and not _label.startswith("Others ("):
+                    show_party_dialog(df, _label)
 
         with col_curve:
             fig_curve = px.line(
