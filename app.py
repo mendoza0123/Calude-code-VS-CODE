@@ -1,33 +1,46 @@
 """Streamlit dashboard for the purchase-register CSV analysis tool.
- 
+
 Run with:
     streamlit run app.py
 """
- 
+
 from __future__ import annotations
- 
+
+from pathlib import Path
 from io import BytesIO
- 
+
 import pandas as pd
 import plotly.express as px
 import streamlit as st
- 
+
 import analysis
 import data_loader
 from data_loader import CANONICAL_FIELDS
- 
- 
+
+
+# --------------------------------------------------------------------------- #
+# Bundled data paths
+# --------------------------------------------------------------------------- #
+
+DATA_DIR = Path(__file__).parent / "data"
+BUNDLED_FILES: dict[str, Path] = {
+    "23-24": DATA_DIR / "Grey_Analysis_23-24.csv",
+    "24-25": DATA_DIR / "Grey_Analysis_24-25.csv",
+    "25-26": DATA_DIR / "Grey_Analysis_25-26.csv",
+}
+
+
 # --------------------------------------------------------------------------- #
 # Page config & cached helpers
 # --------------------------------------------------------------------------- #
- 
+
 st.set_page_config(
     page_title="Purchase Register Analyzer",
     page_icon="\U0001F4CA",
     layout="wide",
 )
- 
- 
+
+
 @st.cache_data(show_spinner=False)
 def _read_csv_cached(file_bytes: bytes, name: str) -> pd.DataFrame:
     """Parse uploaded CSV bytes; cached by content hash."""
@@ -37,8 +50,18 @@ def _read_csv_cached(file_bytes: bytes, name: str) -> pd.DataFrame:
         except UnicodeDecodeError:
             continue
     return pd.read_csv(BytesIO(file_bytes), dtype=str)
- 
- 
+
+
+@st.cache_data(show_spinner=False)
+def _load_bundled() -> dict[str, pd.DataFrame]:
+    """Load the bundled CSV files from the data/ folder."""
+    result: dict[str, pd.DataFrame] = {}
+    for fy, path in BUNDLED_FILES.items():
+        if path.exists():
+            result[fy] = pd.read_csv(path, dtype=str)
+    return result
+
+
 def _build_excel_report(tables: dict[str, pd.DataFrame]) -> bytes:
     """Write every analysis table into a single xlsx file in memory."""
     buf = BytesIO()
@@ -52,33 +75,37 @@ def _build_excel_report(tables: dict[str, pd.DataFrame]) -> bytes:
             else:
                 df.to_excel(writer, sheet_name=safe, index=False)
     return buf.getvalue()
- 
- 
+
+
 # --------------------------------------------------------------------------- #
-# Sidebar — uploads, column mapping, filters
+# Sidebar — data source, uploads, column mapping, filters
 # --------------------------------------------------------------------------- #
- 
+
 st.sidebar.title("\U0001F4C2 Data")
- 
+
 YEAR_SLOTS = ["23-24", "24-25", "25-26"]
-uploaded_raw: dict[str, pd.DataFrame] = {}
+
+# Load bundled data first; users can optionally override with their own files.
+bundled = _load_bundled()
+uploaded_raw: dict[str, pd.DataFrame] = dict(bundled)  # start with bundled
 mappings: dict[str, dict[str, str | None]] = {}
- 
-for fy in YEAR_SLOTS:
-    uploaded = st.sidebar.file_uploader(
-        f"FY 20{fy} CSV", type=["csv"], key=f"uploader_{fy}"
-    )
-    if uploaded is not None:
-        file_bytes = uploaded.getvalue()
-        try:
-            raw = _read_csv_cached(file_bytes, uploaded.name)
-        except Exception as exc:  # pragma: no cover — UI feedback only
-            st.sidebar.error(f"Could not read FY {fy}: {exc}")
-            continue
-        uploaded_raw[fy] = raw
- 
-# Column mapping UI (per year, since different years' CSVs may have the same
-# or different headers).
+
+with st.sidebar.expander("\U0001F4E4 Replace / add CSV files", expanded=False):
+    st.caption("Bundled data is pre-loaded. Upload a file below to override a year.")
+    for fy in YEAR_SLOTS:
+        label = f"FY 20{fy} CSV"
+        if fy in bundled:
+            label += " (bundled \u2714)"
+        uploaded = st.file_uploader(label, type=["csv"], key=f"uploader_{fy}")
+        if uploaded is not None:
+            file_bytes = uploaded.getvalue()
+            try:
+                uploaded_raw[fy] = _read_csv_cached(file_bytes, uploaded.name)
+                st.success(f"FY {fy} replaced with uploaded file.")
+            except Exception as exc:
+                st.error(f"Could not read FY {fy}: {exc}")
+
+# Column mapping UI
 if uploaded_raw:
     with st.sidebar.expander("\u2699\uFE0F Column mapping", expanded=False):
         for fy, raw in uploaded_raw.items():
@@ -98,18 +125,19 @@ if uploaded_raw:
                 mapping[field] = None if choice == "(none)" else choice
             mappings[fy] = mapping
             st.divider()
- 
+
 # Build uploads dict and load.
 uploads_for_loader = {
     fy: (uploaded_raw[fy], mappings.get(fy, data_loader.auto_detect_mapping(uploaded_raw[fy].columns)))
     for fy in uploaded_raw
 }
 load_result = data_loader.load_and_clean(uploads_for_loader) if uploads_for_loader else None
- 
+
 if load_result is None or load_result.df.empty:
     st.title("Purchase Register Analyzer")
     st.info(
-        "Upload at least one fiscal-year CSV from the left sidebar to begin.\n\n"
+        "No data found. Place CSV files in the `data/` folder or upload them "
+        "using the sidebar.\n\n"
         "Expected columns (names flexible, will be auto-detected): "
         "**Party, Bill No, Bill Date, Quality, Qty, Rate, Amount**."
     )
@@ -192,13 +220,20 @@ st.divider()
 # Tabs — the five analyses
 # --------------------------------------------------------------------------- #
  
-tab_party, tab_quality, tab_monthly, tab_highvalue, tab_pricegap = st.tabs(
+(
+    tab_party, tab_quality, tab_monthly, tab_highvalue, tab_pricegap,
+    tab_rate_trend, tab_ledger, tab_yoy, tab_concentration,
+) = st.tabs(
     [
-        "\U0001F3EA Party-wise Totals",
+        "\U0001F3EA Party Totals",
         "\U0001F9F5 Quality Analysis",
         "\U0001F4C8 Monthly Trend",
-        "\U0001F48E High-Value Transactions",
+        "\U0001F48E High-Value Bills",
         "\u2696\uFE0F Price Gaps",
+        "\U0001F4C9 Rate Trend",
+        "\U0001F4CB Party Ledger",
+        "\U0001F4CA Year-on-Year",
+        "\U0001F967 Supplier Risk",
     ]
 )
  
@@ -367,6 +402,207 @@ with tab_pricegap:
             st.info("No qualities have more than one party — nothing to compare.")
  
  
+
+
+# ---- Tab 6: Quality rate trend ------------------------------------------- #
+with tab_rate_trend:
+    st.subheader("Quality Rate Trend over Time")
+    rt_df = analysis.quality_rate_trend(df)
+    if rt_df.empty:
+        st.info("No dated rate data for the current filters.")
+    else:
+        all_qualities = sorted(rt_df["quality"].unique().tolist())
+        top5 = (
+            df.groupby("quality")["amount"].sum()
+            .sort_values(ascending=False)
+            .head(5)
+            .index.tolist()
+        )
+        selected_q = st.multiselect(
+            "Qualities to plot", all_qualities,
+            default=[q for q in top5 if q in all_qualities],
+            key="rt_quality_pick",
+        )
+        if not selected_q:
+            st.info("Select at least one quality above.")
+        else:
+            plot_df = rt_df.loc[rt_df["quality"].isin(selected_q)]
+            fig = px.line(
+                plot_df,
+                x="month_start",
+                y="avg_rate",
+                color="quality",
+                markers=True,
+                labels={"month_start": "Month", "avg_rate": "Avg Rate (₹/mtr)", "quality": "Quality"},
+                title="Monthly average rate per fabric quality",
+                hover_data={"total_qty": ":,.0f", "bill_count": True, "fiscal_year": True},
+            )
+            fig.update_layout(hovermode="x unified")
+            st.plotly_chart(fig, use_container_width=True)
+
+            disp = plot_df[["quality", "year_month", "fiscal_year", "avg_rate", "total_qty", "bill_count"]].copy()
+            disp["year_month"] = disp["year_month"].astype(str)
+            disp["avg_rate"] = disp["avg_rate"].map(lambda v: f"{v:,.2f}")
+            disp["total_qty"] = disp["total_qty"].map(lambda v: f"{v:,.0f}")
+            st.dataframe(disp, use_container_width=True, hide_index=True)
+
+
+# ---- Tab 7: Party ledger ------------------------------------------------- #
+with tab_ledger:
+    st.subheader("Party Ledger")
+    all_parties = sorted(df["party"].dropna().unique().tolist())
+    if not all_parties:
+        st.info("No party data available.")
+    else:
+        chosen_party = st.selectbox("Select a party", all_parties, key="ledger_party")
+        ledger = analysis.party_ledger(df, chosen_party)
+        if ledger.empty:
+            st.info("No bills found for this party.")
+        else:
+            total_amt = ledger["amount"].sum()
+            total_qty = ledger["qty"].sum()
+            lc1, lc2, lc3, lc4 = st.columns(4)
+            lc1.metric("Bills", f"{len(ledger):,}")
+            lc2.metric("Total Qty", f"{total_qty:,.0f}")
+            lc3.metric("Total Amount", analysis.format_inr(total_amt))
+            lc4.metric("Avg Rate", f"{(total_amt/total_qty if total_qty else 0):,.2f}")
+
+            yearly = (
+                ledger.groupby("fiscal_year")
+                .agg(total_amount=("amount", "sum"), total_qty=("qty", "sum"), bills=("amount", "size"))
+                .reset_index()
+            )
+            fig_y = px.bar(
+                yearly, x="fiscal_year", y="total_amount",
+                text_auto=".3s",
+                labels={"fiscal_year": "Fiscal Year", "total_amount": "Amount (₹)"},
+                title=f"Annual spend — {chosen_party}",
+            )
+            st.plotly_chart(fig_y, use_container_width=True)
+
+            st.markdown("**All bills**")
+            disp = ledger.copy()
+            disp["bill_date"] = disp["bill_date"].dt.strftime("%d-%b-%Y")
+            disp["amount"] = disp["amount"].map(analysis.format_inr)
+            disp["rate"] = disp["rate"].map(lambda v: f"{v:,.2f}" if pd.notna(v) else "")
+            disp["qty"] = disp["qty"].map(lambda v: f"{v:,.2f}" if pd.notna(v) else "")
+            st.dataframe(disp, use_container_width=True, hide_index=True)
+
+            st.download_button(
+                f"Download {chosen_party} ledger as CSV",
+                data=ledger.to_csv(index=False).encode("utf-8"),
+                file_name=f"ledger_{chosen_party.replace(' ', '_')}.csv",
+                mime="text/csv",
+                key="ledger_download",
+            )
+
+
+# ---- Tab 8: Year-on-Year comparison -------------------------------------- #
+with tab_yoy:
+    st.subheader("Year-on-Year Comparison")
+    yoy = analysis.yoy_comparison(df)
+    if yoy.empty:
+        st.info("Need data from at least one fiscal year.")
+    else:
+        col_a, col_b = st.columns(2)
+        with col_a:
+            fig_amt = px.bar(
+                yoy, x="fiscal_year", y="total_amount",
+                text_auto=".3s",
+                labels={"fiscal_year": "FY", "total_amount": "Total Amount (₹)"},
+                title="Total spend by fiscal year",
+            )
+            st.plotly_chart(fig_amt, use_container_width=True)
+        with col_b:
+            fig_qty = px.bar(
+                yoy, x="fiscal_year", y="total_qty",
+                text_auto=".3s",
+                labels={"fiscal_year": "FY", "total_qty": "Total Qty (mtrs)"},
+                title="Total quantity by fiscal year",
+            )
+            st.plotly_chart(fig_qty, use_container_width=True)
+
+        fig_rate = px.line(
+            yoy, x="fiscal_year", y="weighted_avg_rate",
+            markers=True,
+            labels={"fiscal_year": "FY", "weighted_avg_rate": "Weighted Avg Rate (₹/mtr)"},
+            title="Weighted average rate trend",
+        )
+        st.plotly_chart(fig_rate, use_container_width=True)
+
+        disp = yoy.copy()
+        disp["total_amount"] = disp["total_amount"].map(analysis.format_inr)
+        disp["total_qty"] = disp["total_qty"].map(lambda v: f"{v:,.0f}")
+        disp["weighted_avg_rate"] = disp["weighted_avg_rate"].map(lambda v: f"{v:,.2f}")
+        disp["amount_growth_pct"] = disp["amount_growth_pct"].map(
+            lambda v: f"{v:+.1f}%" if pd.notna(v) else "—"
+        )
+        disp["qty_growth_pct"] = disp["qty_growth_pct"].map(
+            lambda v: f"{v:+.1f}%" if pd.notna(v) else "—"
+        )
+        st.dataframe(disp, use_container_width=True, hide_index=True)
+
+
+# ---- Tab 9: Supplier concentration risk ---------------------------------- #
+with tab_concentration:
+    st.subheader("Supplier Concentration Risk")
+    pareto = analysis.pareto_parties(df)
+    summary = analysis.pareto_summary(df)
+    if pareto.empty:
+        st.info("No party data available.")
+    else:
+        pk1, pk2, pk3 = st.columns(3)
+        pk1.metric("Parties driving 50% spend", summary["parties_for_50pct"])
+        pk2.metric("Parties driving 80% spend", summary["parties_for_80pct"])
+        pk3.metric("Parties driving 90% spend", summary["parties_for_90pct"])
+
+        top_n_conc = st.slider(
+            "Show top N suppliers in pie chart", 5, min(20, len(pareto)), 10, key="conc_slider"
+        )
+        top_pareto = pareto.head(top_n_conc).copy()
+        others_amt = pareto.iloc[top_n_conc:]["total_amount"].sum()
+        if others_amt > 0:
+            total_spend = pareto["total_amount"].sum()
+            others_row = pd.DataFrame([{
+                "party": f"Others ({len(pareto) - top_n_conc})",
+                "total_amount": others_amt,
+                "share_pct": others_amt / total_spend * 100 if total_spend else 0,
+                "cum_share_pct": 100.0,
+                "rank": top_n_conc + 1,
+            }])
+            pie_df = pd.concat([top_pareto, others_row], ignore_index=True)
+        else:
+            pie_df = top_pareto
+
+        col_pie, col_curve = st.columns(2)
+        with col_pie:
+            fig_pie = px.pie(
+                pie_df, names="party", values="total_amount",
+                title=f"Spend share — top {top_n_conc} parties",
+                hole=0.35,
+            )
+            fig_pie.update_traces(textposition="inside", textinfo="percent+label")
+            st.plotly_chart(fig_pie, use_container_width=True)
+
+        with col_curve:
+            fig_curve = px.line(
+                pareto, x="rank", y="cum_share_pct",
+                labels={"rank": "# Suppliers (ranked by spend)", "cum_share_pct": "Cumulative spend %"},
+                title="Pareto curve",
+            )
+            fig_curve.add_hline(
+                y=80, line_dash="dash", line_color="red",
+                annotation_text="80%", annotation_position="bottom right",
+            )
+            fig_curve.update_layout(yaxis_range=[0, 100])
+            st.plotly_chart(fig_curve, use_container_width=True)
+
+        disp = pareto.copy()
+        disp["total_amount"] = disp["total_amount"].map(analysis.format_inr)
+        disp["share_pct"] = disp["share_pct"].map(lambda v: f"{v:.1f}%")
+        disp["cum_share_pct"] = disp["cum_share_pct"].map(lambda v: f"{v:.1f}%")
+        st.dataframe(disp, use_container_width=True, hide_index=True)
+
 # --------------------------------------------------------------------------- #
 # Footer — full Excel export
 # --------------------------------------------------------------------------- #
@@ -381,6 +617,11 @@ tables = {
     .assign(year_month=lambda d: d["year_month"].astype(str)),
     "High-Value Bills": analysis.high_value_transactions(df, threshold=float(threshold)),
     "Price Gaps": analysis.price_gaps(df),
+    "Rate Trend": analysis.quality_rate_trend(df)
+    .drop(columns=["month_start"], errors="ignore")
+    .assign(year_month=lambda d: d["year_month"].astype(str)),
+    "Year-on-Year": analysis.yoy_comparison(df),
+    "Supplier Risk": analysis.pareto_parties(df),
 }
  
 xlsx_bytes = _build_excel_report(tables)

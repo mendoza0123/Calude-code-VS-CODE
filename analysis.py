@@ -469,6 +469,54 @@ def potential_duplicates(df: pd.DataFrame) -> pd.DataFrame:
     ].reset_index(drop=True)
  
  
+def quality_rate_trend(df: pd.DataFrame) -> pd.DataFrame:
+    """Weighted-avg rate per (quality, month) for time-series trend charts.
+
+    Returns columns: quality, year_month, month_start, fiscal_year,
+    avg_rate, total_qty, bill_count.
+    """
+    cols = ["quality", "year_month", "month_start", "fiscal_year",
+            "avg_rate", "total_qty", "bill_count"]
+    if df.empty or df["bill_date"].isna().all():
+        return pd.DataFrame(columns=cols)
+
+    tmp = df.dropna(subset=["bill_date", "quality", "rate"]).copy()
+    tmp = tmp.loc[(tmp["rate"] > 0) & (tmp["qty"] > 0)]
+    if tmp.empty:
+        return pd.DataFrame(columns=cols)
+
+    tmp["year_month"] = tmp["bill_date"].dt.to_period("M")
+    grp = (
+        tmp.groupby(["quality", "year_month", "fiscal_year"], dropna=True)
+        .agg(
+            total_amount=("amount", "sum"),
+            total_qty=("qty", "sum"),
+            bill_count=("rate", "size"),
+        )
+        .reset_index()
+    )
+    grp["avg_rate"] = grp.apply(
+        lambda r: (r["total_amount"] / r["total_qty"]) if r["total_qty"] else 0.0,
+        axis=1,
+    )
+    grp["month_start"] = grp["year_month"].dt.to_timestamp()
+    return grp[cols].sort_values(["quality", "year_month"]).reset_index(drop=True)
+
+
+def party_ledger(df: pd.DataFrame, party: str) -> pd.DataFrame:
+    """All bills for a single party across all fiscal years, newest first."""
+    cols = ["fiscal_year", "bill_date", "bill_no", "quality", "qty", "rate", "amount"]
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+    sub = df.loc[df["party"] == party].copy()
+    if sub.empty:
+        return pd.DataFrame(columns=cols)
+    return (
+        sub.sort_values(["bill_date", "bill_no"], ascending=[False, False])
+        .reset_index(drop=True)[cols]
+    )
+
+
 def top_qualities_by_amount(df: pd.DataFrame, n: int = 10) -> pd.DataFrame:
     """Quick top-N qualities — used for compact overview charts."""
     q = quality_totals(df)
